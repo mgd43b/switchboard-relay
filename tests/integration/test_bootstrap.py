@@ -62,6 +62,44 @@ async def test_auto_join_charter_and_identity(tmp_path, modern):
         assert (await call(a, "bootstrap"))["you"] == "back"
 
 
+async def test_coordinator_releases_a_live_sessions_name(tmp_path):
+    env = {
+        **os.environ,
+        "SWITCHBOARD_DB": str(tmp_path / "b.db"),
+        "SWITCHBOARD_AUTO": "1",
+        "SWITCHBOARD_NAME": "",
+        "SWITCHBOARD_ROLE": "",
+    }
+    async with AsyncExitStack() as stack:
+        clients = []
+        for _ in range(3):
+            params = StdioServerParameters(
+                command=sys.executable, args=["-m", "switchboard_relay.server"], env=env
+            )
+            r, w = await stack.enter_async_context(stdio_client(params))
+            c = await stack.enter_async_context(ClientSession(r, w))
+            await c.initialize()
+            await c.call_tool("bootstrap", {})
+            clients.append(c)
+        coordinator, old, new = clients
+        takeover = {"name": "worker-2"}
+
+        assert not (await old.call_tool("register", takeover)).is_error
+        await coordinator.call_tool("send", {"to": "worker-2", "body": "ruling"})
+        assert "name_in_use" in (await new.call_tool("register", takeover)).content[0].text
+        refused = await new.call_tool("release", takeover)
+        assert "coordinator_required" in refused.content[0].text
+
+        assert not (await coordinator.call_tool("release", takeover)).is_error
+        assert not (await new.call_tool("register", takeover)).is_error
+        got = (await new.call_tool("inbox", {})).structured_content
+        assert [m["body"] for m in got["messages"]] == ["ruling"]
+        for hook in ("host_standby", "codex_standby"):
+            ended = await old.call_tool(hook, {"timeout_s": 5})
+            assert ended.structured_content == {"continue": True}
+        assert "name_released" in (await old.call_tool("inbox", {})).content[0].text
+
+
 def test_sigterm_cleans_session(tmp_path):
     import json
     import select

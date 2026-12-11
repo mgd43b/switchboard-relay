@@ -407,6 +407,7 @@ The tools, grouped by what you reach for:
 | `register` | `register(name?, role?)` | Claim or change this session's address. A session is already registered automatically under a unique generated address when it connects, so call this to pick an explicit `name` (e.g. `"lead"`). Explicit names are protected: if another live session holds the name, the call fails instead of sharing its mailbox. Registering a new name renames this session and drops the old one. Mail already queued for the old address moves with you to the new one. `role` is an optional shared group address. Returns the `board` you joined and the live participants. |
 | `participants` | `participants()` | List the live sessions: `name`, `role`, `idle_seconds`. A session stays listed for as long as its process is connected, whatever it's busy with; `idle_seconds` separately reports how long it's been since that peer last *used* switchboard, so a quiet peer reads as live-but-idle rather than dropping off the list. |
 | `unregister` | `unregister()` | Leave the switchboard (drop out of `participants()`). Your mailbox is preserved for when you return. |
+| `release` | `release(name)` | [Free another session's name](#handing-a-name-to-a-replacement-session) so its replacement can register it. Only the board's coordinator can call it. |
 
 **Send** — put a message in someone's mailbox
 
@@ -567,11 +568,12 @@ session connects, its switchboard process:
    charter, so send it the conventions as an ordinary message if it needs them.
 
 **Who edits the charter.** The first session on a board becomes its **coordinator**, the only
-session that can change the charter with `set_charter()`. If the coordinator exits, or its lease
+session that can change the charter with `set_charter()` or [release a
+name](#handing-a-name-to-a-replacement-session). If the coordinator exits, or its lease
 lapses (180 seconds without a heartbeat), the oldest live session takes over automatically. A
-coordinator that comes back doesn't reclaim the role. The coordinator owns the charter only: it
-doesn't assign work, and no session is elected to lead or delegate. A human can transfer the role
-from a terminal:
+coordinator that comes back doesn't reclaim the role. The role covers those two things only: the
+coordinator doesn't assign work, and no session is elected to lead or delegate. A human can
+transfer the role from a terminal:
 
 ```bash
 switchboard-relay charter                                          # print charter, revision, coordinator, peers (JSON)
@@ -587,6 +589,32 @@ peer mail only within the task you've already given it.
 
 Set `SWITCHBOARD_AUTO=0` to turn off automatic identity, discovery, and listening and go back to
 explicit `register()` calls.
+
+### Handing a name to a replacement session
+
+A stopped session keeps its name until its lease runs out, 180 seconds after its process ends. A
+session whose process is still running, even idle or orphaned, keeps it indefinitely. To move the
+work to a new session without waiting, have the coordinator release the name, then register it
+from the replacement:
+
+```text
+release("worker-2")               # in the coordinator session
+register("worker-2", "worker")    # in the replacement session
+```
+
+Pass the role again if the old session had one. It isn't carried over, and role mail and
+`task_claim()` depend on it.
+
+- Mail the old session never acknowledged, including mail it had already claimed, stays queued for
+  `worker-2` and goes to whoever registers the name next. Senders don't need to resend anything.
+- The old session's calls fail with `name_released` until it registers a different name, and it
+  can't take `worker-2` back.
+- The name drops out of `participants()` at once.
+- A task the old session had claimed stays assigned until its task lease expires, then returns to
+  the queue.
+
+If the session that should do this isn't the coordinator, transfer the role to it with
+`switchboard-relay charter --coordinator`, shown above.
 
 ---
 

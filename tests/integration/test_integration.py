@@ -136,6 +136,8 @@ async def test_tools_advertise_codex_approval_hints(tmp_path):
         assert tools["ack"].annotations.idempotent_hint is True
         assert tools["status"].annotations.destructive_hint is False
         assert tools["unregister"].annotations.idempotent_hint is True
+        assert tools["release"].annotations.destructive_hint is True
+        assert tools["release"].annotations.idempotent_hint is False
 
 
 async def test_codex_standby_tools_work_over_the_wire(tmp_path):
