@@ -49,6 +49,10 @@ class Protocol:
             );
             CREATE INDEX IF NOT EXISTS idx_startup_reservations_expiry
                 ON relay_startup_reservations (expires);
+            CREATE TABLE IF NOT EXISTS relay_releases (
+                token TEXT NOT NULL, name TEXT NOT NULL, released REAL NOT NULL,
+                PRIMARY KEY (token, name)
+            );
             CREATE TABLE IF NOT EXISTS relay_charters (
                 revision INTEGER PRIMARY KEY, text TEXT NOT NULL,
                 editor TEXT NOT NULL, updated REAL NOT NULL
@@ -120,6 +124,8 @@ class Protocol:
 
     def claim(self, token, name, role, *, now, client="", explicit=True, startup_token=None):
         with self.transaction() as c:
+            if self._was_released(c, token, name):
+                raise ValueError(f"name_released: {name}; choose another explicit address")
             old = c.execute("SELECT name FROM relay_sessions WHERE token=?", (token,)).fetchone()
             target = c.execute(
                 "SELECT token,expires FROM relay_sessions WHERE name=?", (name,)
@@ -142,7 +148,10 @@ class Protocol:
                 occupied = True
             if occupied:
                 if explicit:
-                    raise ValueError(f"name_in_use: {name}; choose another explicit address")
+                    raise ValueError(
+                        f"name_in_use: {name}; choose another explicit address, or if you "
+                        "are replacing that session, ask the coordinator to release() it"
+                    )
                 name = f"{name}-{secrets.token_hex(6)}"
             if target and target["token"] != token:
                 c.execute("DELETE FROM relay_sessions WHERE name=?", (name,))
@@ -179,6 +188,53 @@ class Protocol:
                 )
             self._elect(c, now)
         return name
+
+    def release(self, token, name, now) -> bool:
+        """Free ``name`` from another session, on the coordinator's say-so.
+
+        The holder's rows are deleted rather than expired, because its keepalive
+        would revive an expired lease. Its token is barred from claiming the name
+        again, and mail it claimed but never acknowledged becomes available to
+        the next holder at once. Returns False if nothing was registered.
+        """
+        with self.transaction() as c:
+            self._elect(c, now)
+            if c.execute("SELECT coordinator FROM relay_board").fetchone()[0] != token:
+                raise ValueError("coordinator_required")
+            holder = c.execute("SELECT token FROM relay_sessions WHERE name=?", (name,)).fetchone()
+            if holder:
+                if holder["token"] == token:
+                    raise ValueError("cannot_release_self: call unregister() to leave")
+                c.execute(
+                    "INSERT OR REPLACE INTO relay_releases VALUES(?,?,?)",
+                    (holder["token"], name, now),
+                )
+                c.execute("DELETE FROM relay_sessions WHERE token=?", (holder["token"],))
+            listed = c.execute("DELETE FROM participants WHERE name=?", (name,)).rowcount
+            held = "claimant=? AND body IS NOT NULL AND lease_expires_at>?"
+            if c.execute(f"SELECT 1 FROM message_deliveries WHERE {held}", (name, now)).fetchone():
+                # A new claim version lets watchers notice the early redelivery.
+                c.execute("UPDATE relay_claim_version SET version=version+1")
+                c.execute(
+                    "UPDATE message_deliveries SET lease_expires_at=?, "
+                    f"claim_version=(SELECT version FROM relay_claim_version) WHERE {held}",
+                    (now, name, now),
+                )
+        return bool(holder or listed)
+
+    def was_released(self, token, name=None) -> bool:
+        """Whether this session had ``name`` (or any name) released from it."""
+        with self.store._connect() as c:
+            return self._was_released(c, token, name)
+
+    def _was_released(self, conn, token, name=None) -> bool:
+        return (
+            conn.execute(
+                "SELECT 1 FROM relay_releases WHERE token=? AND name=COALESCE(?,name)",
+                (token, name),
+            ).fetchone()
+            is not None
+        )
 
     def owns(self, token, name):
         with self.store._connect() as c:
