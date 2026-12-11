@@ -554,7 +554,7 @@ class Switchboard:
         The public ``standby()`` tool is the opt-in gate.
         """
         conn = self._conns.get(self._sid(ctx))
-        if conn is None or not conn.standby or self._is_released(conn):
+        if conn is None or not conn.standby:
             return {"continue": True}
 
         timeout_s = _clamp_timeout(timeout_s)
@@ -566,7 +566,11 @@ class Switchboard:
                 self._heartbeat(conn, now)
                 last_heartbeat = now
                 await self._progress(ctx, deadline - timeout_s)
-            if self.store.has_messages(conn.name, conn.role, now=now, max_age=self.msg_ttl):
+            waiting = self.store.has_messages(conn.name, conn.role, now=now, max_age=self.msg_ttl)
+            # Checked after the read: once released, that mail is the replacement's.
+            if self._is_released(conn):
+                return {"continue": True}
+            if waiting:
                 self._resolve(ctx)
                 return {
                     "decision": "block",
@@ -1357,14 +1361,19 @@ class Switchboard:
         Bounds the registry to (live sessions + at most one TTL window of
         stragglers) -- no unbounded leak.
 
-        A released session stays bound: evicting it would let its next call
-        rejoin automatically instead of being refused.
+        A released session stays bound on stdio: there is only the one, and
+        evicting it would let its next call rejoin automatically instead of
+        being refused. A multi-client server drops it even if a replacement
+        keeps the name live, once no receive can still be using it. Its token
+        survives while the connection is open, so the old name stays barred.
         """
-        stale = [
-            sid
-            for sid, c in self._conns.items()
-            if c.name not in live_names and not self.protocol.was_released(c.token, c.name)
-        ]
+
+        def is_stale(c: _Conn) -> bool:
+            if self._is_released(c):
+                return not self._stdio and not self._active_receivers
+            return c.name not in live_names
+
+        stale = [sid for sid, c in self._conns.items() if is_stale(c)]
         for sid in stale:
             del self._conns[sid]
         if not self._stdio:  # stdio has one connection and one token for life

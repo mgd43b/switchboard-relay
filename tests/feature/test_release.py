@@ -3,7 +3,9 @@
 Each ``Switchboard`` on the shared database stands in for one stdio process.
 """
 
+import gc
 import time
+import weakref
 
 import anyio
 import pytest
@@ -16,7 +18,7 @@ from switchboard_relay.store import Store
 
 
 def _session(path, name="", **kwargs):
-    board = Switchboard(Store(path), **kwargs)
+    board = Switchboard(Store(path), stdio=True, **kwargs)
     ctx = FakeCtx(FakeSession())
     if name:
         board.register(ctx, name)
@@ -165,6 +167,43 @@ async def test_wait_in_progress_cannot_claim_the_replacements_mail(db):
             with pytest.raises(ToolError, match="name_released"):
                 await old.wait(oc, 5)
     assert new.inbox(nc)["messages"][0]["body"] == "for the replacement"
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_standby_in_progress_ends_quietly_when_released(db, replaced):
+    lead, lc = _session(db, "lead")
+    old, oc = _session(db, "worker-2")
+    old.standby(oc)
+
+    async def release():
+        await anyio.sleep(0.05)
+        lead.release(lc, "worker-2")
+        if replaced:
+            _session(db, "worker-2")
+            lead.send(lc, "worker-2", "for the replacement")
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(release)
+            assert await old.codex_standby(oc, 30) == {"continue": True}
+
+
+def test_multi_client_server_drops_a_released_connection(db):
+    board = Switchboard(Store(db))
+    lead, old, new = (FakeCtx(FakeSession()) for _ in range(3))
+    board.register(lead, "lead")
+    board.register(old, "worker-2")
+    board.release(lead, "worker-2")
+    board.register(new, "worker-2")  # keeps the name live
+
+    assert board._sid(old) not in board._conns
+    with pytest.raises(ToolError, match="name_released"):
+        board.register(old, "worker-2")  # still open, so still barred
+
+    connection = weakref.ref(old.session._connection)
+    del old
+    gc.collect()
+    assert connection() is None
 
 
 def test_only_the_coordinator_can_release(db):
